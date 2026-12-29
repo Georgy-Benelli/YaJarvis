@@ -1,6 +1,8 @@
 //! Подсветка Станции 2 (station-midi). Панель и логотип делят один кадр RGBW.
 
 use super::{Mode, Rgbw, rgb_pwm};
+use crate::led_midi::{MusicLook, Rgb};
+use crate::music_meter::{BANDS, Sound};
 use crate::led_pattern::LedPattern;
 use std::{collections::HashMap, sync::Arc};
 use std::{
@@ -78,6 +80,7 @@ pub(super) struct Panel {
     state: State,
     pub(super) handoffs: u64,
     pub(super) errors: u64,
+    music_since: Option<Instant>,
 }
 
 struct Exit {
@@ -172,6 +175,7 @@ impl Panel {
             frames: 0,
             handoffs: 0,
             errors: 0,
+            music_since: None,
         })
     }
 
@@ -220,6 +224,7 @@ impl Panel {
     }
 
     pub(super) fn paint(&mut self, mode: Mode, color: Rgbw, elapsed: Duration, dim: f64) {
+        self.music_since = None;
         self.exit = None;
         if let Some(frame) = self
             .clips
@@ -233,9 +238,44 @@ impl Panel {
     }
 
     pub(super) fn stopwatch(&mut self, color: [u8; 3], now: Instant) {
+        self.music_since = None;
         self.exit = None;
         let mut frame = BLACK;
         let [r, g, b] = color;
+        frame[PANEL..].fill([r, g, b, 0]);
+        self.present(frame, now);
+    }
+
+    /// Панель и логотип делят один кадр. Когда спектр недоступен, цвет движется волной.
+    pub(super) fn paint_music(&mut self, sound: &Sound, look: MusicLook, dim: f64, now: Instant) {
+        let since = *self.music_since.get_or_insert(now);
+        self.exit = None;
+        let t = now.saturating_duration_since(since).as_secs_f64();
+        let brightness = (look.brightness.clamp(5, 100) as f64 / 100.0) * dim;
+        let count = look.count.clamp(1, 3);
+        let base_color = |pos: f64| -> Rgb {
+            match look.mode {
+                crate::settings::MusicLedMode::Rgb => crate::led_midi::vivid((pos + t * 0.06) * 360.0),
+                crate::settings::MusicLedMode::Gradient => {
+                    crate::led_midi::gradient(look.colors[0], t * 0.06, pos, pos)
+                }
+                _ => look.colors[((pos * count as f64) as usize).min(count - 1)],
+            }
+        };
+        let mut frame = BLACK;
+        for i in 0..PANEL {
+            let pos = i as f64 / (PANEL.saturating_sub(1)) as f64;
+            let band = ((pos * BANDS as f64) as usize).min(BANDS - 1);
+            let bar = sound.bands[band];
+            let wave = 0.5 + 0.5 * (t * 2.2 - pos * 5.0).sin();
+            let pulse = (0.10 + 0.45 * bar + 0.20 * sound.loud + 0.25 * wave
+                + if sound.beat { 0.25 * sound.kick } else { 0.0 }).clamp(0.0, 1.0);
+            let c = base_color(pos).map(|v| (v * pulse * brightness).clamp(0.0, 1.0));
+            let [r, g, b] = rgb_pwm(c);
+            frame[i] = [r, g, b, 0];
+        }
+        let logo_level = (brightness * (0.12 + 0.75 * sound.kick.max(sound.loud * 0.35))).clamp(0.0, 1.0);
+        let [r, g, b] = rgb_pwm(base_color(0.0).map(|v| v * logo_level));
         frame[PANEL..].fill([r, g, b, 0]);
         self.present(frame, now);
     }
@@ -274,6 +314,7 @@ impl Panel {
 
     pub(super) fn release(&mut self) {
         self.exit = None;
+        self.music_since = None;
         // Алиса могла обновить только одну зону. В другой мог остаться наш кадр.
         let ours = match std::mem::replace(&mut self.state, State::Idle) {
             State::Idle => return,
@@ -281,6 +322,16 @@ impl Panel {
         };
         if let Some(current) = self.read() {
             self.clear_ours(&ours, current);
+        }
+    }
+
+    pub(super) fn music_active(&self) -> bool {
+        self.music_since.is_some()
+    }
+
+    pub(super) fn release_music(&mut self) {
+        if self.music_active() {
+            self.release();
         }
     }
 
@@ -322,6 +373,48 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_releases_both_zones_without_erasing_speech_or_firmware() {
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
+        let look = MusicLook {
+            colors: [[1., 0., 0.], [0., 0., 1.], [0.; 3]],
+            count: 2,
+            brightness: 100,
+            ring_enabled: true,
+            mode: crate::settings::MusicLedMode::CoverTwo,
+            display: crate::music::PluginDisplayMode::Off,
+            alice_preset: Default::default(),
+        };
+        let now = Instant::now();
+        let sound = Sound::default();
+        panel.paint_music(&sound, look, 1., now);
+        let first = panel.read().unwrap();
+        assert!(first[0][0] > 0 && first[PANEL - 1][2] > 0 && first[PANEL][0] > 0);
+        panel.paint_music(&sound, look, 1., now + Duration::from_millis(500));
+        assert_ne!(first, panel.read().unwrap());
+        panel.release_music();
+        assert!(!panel.music_active());
+        assert_eq!(panel.read(), Some(BLACK));
+
+        panel.paint_music(&sound, look, 1., now);
+        panel.paint(Mode::Listening, [0., 1., 0., 0.], Duration::ZERO, 1.);
+        let voice = panel.read().unwrap();
+        assert_ne!(voice, BLACK);
+        panel.release_music();
+        assert_eq!(panel.read(), Some(voice));
+
+        panel.paint_music(&sound, look, 1., now);
+        let mut current = panel.read().unwrap();
+        current[..PANEL].fill([0, 53, 0, 0]);
+        fs::write(&fb, current.as_flattened()).unwrap();
+        panel.release_music();
+        current[PANEL..].fill([0; 4]);
+        assert_eq!(panel.read(), Some(current));
+        assert_eq!(panel.errors, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn yields_until_firmware_stops_then_resumes_with_current_frame() {
