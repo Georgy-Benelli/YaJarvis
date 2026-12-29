@@ -81,6 +81,9 @@ pub(super) struct Panel {
     pub(super) handoffs: u64,
     pub(super) errors: u64,
     music_since: Option<Instant>,
+    music_stop_until: Option<Instant>,
+    black_retries: Option<(Instant, u8)>,
+    pub(super) black_refreshes: u64,
 }
 
 struct Exit {
@@ -176,6 +179,9 @@ impl Panel {
             handoffs: 0,
             errors: 0,
             music_since: None,
+            music_stop_until: None,
+            black_retries: None,
+            black_refreshes: 0,
         })
     }
 
@@ -248,6 +254,11 @@ impl Panel {
 
     /// Панель и логотип делят один кадр. Когда спектр недоступен, цвет движется волной.
     pub(super) fn paint_music(&mut self, sound: &Sound, look: MusicLook, dim: f64, now: Instant) {
+        // Пока провайдер обрабатывает паузу, прежнее playing ещё может быть true.
+        if self.music_stop_until.is_some_and(|until| now < until) {
+            return;
+        }
+        self.music_stop_until = None;
         let since = *self.music_since.get_or_insert(now);
         self.exit = None;
         let t = now.saturating_duration_since(since).as_secs_f64();
@@ -281,6 +292,7 @@ impl Panel {
     }
 
     fn present(&mut self, next: Frame, now: Instant) {
+        self.black_retries = None;
         // Пока Алиса меняет кадры, только наблюдаем. Смена режима Джарвиса
         // не сбрасывает паузу, после неё показываем актуальный кадр.
         if self.active() {
@@ -321,7 +333,43 @@ impl Panel {
             State::Showing(ours) | State::Yielded { ours, .. } => ours,
         };
         if let Some(current) = self.read() {
-            self.clear_ours(&ours, current);
+            let was_ours = current == ours;
+            let cleared = self.clear_ours(&ours, current);
+            if was_ours && cleared == BLACK {
+                // Очередь контроллера отделена от памяти fb0. Подтверждаем
+                // последний кадр ещё дважды, только пока панель свободна.
+                self.black_retries = Some((Instant::now() + Duration::from_millis(65), 2));
+            }
+        }
+    }
+
+    pub(super) fn stop_music(&mut self, now: Instant) {
+        // Не блокируем новые треки навсегда, если сервис не принял паузу.
+        self.music_stop_until = Some(now + Duration::from_secs(3));
+        if self.music_active() || self.exiting() {
+            self.release();
+        }
+    }
+
+    pub(super) fn music_stopped(&mut self) {
+        self.music_stop_until = None;
+        self.release_music();
+    }
+
+    pub(super) fn pending_refresh(&self) -> bool {
+        self.black_retries.is_some()
+    }
+
+    pub(super) fn refresh_black(&mut self, now: Instant) {
+        let Some((at, left)) = self.black_retries else { return };
+        if now < at { return; }
+        self.black_retries = None;
+        if self.active() || self.read() != Some(BLACK) { return; }
+        if self.write(&BLACK) {
+            self.black_refreshes += 1;
+        }
+        if left > 1 {
+            self.black_retries = Some((now + Duration::from_millis(130), left - 1));
         }
     }
 
@@ -374,11 +422,8 @@ impl Panel {
 mod tests {
     use super::*;
 
-    #[test]
-    fn music_releases_both_zones_without_erasing_speech_or_firmware() {
-        let (dir, fb) = super::super::tests::station2_fixture();
-        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
-        let look = MusicLook {
+    fn music_look() -> MusicLook {
+        MusicLook {
             colors: [[1., 0., 0.], [0., 0., 1.], [0.; 3]],
             count: 2,
             brightness: 100,
@@ -386,7 +431,73 @@ mod tests {
             mode: crate::settings::MusicLedMode::CoverTwo,
             display: crate::music::PluginDisplayMode::Off,
             alice_preset: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn voice_stop_ignores_late_playing_until_pause_or_timeout() {
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
+        let now = Instant::now();
+        let paint = |p: &mut Panel, at| p.paint_music(&Sound::default(), music_look(), 1., at);
+        paint(&mut panel, now);
+        panel.stop_music(now);
+        assert_eq!(panel.read(), Some(BLACK));
+        paint(&mut panel, now + Duration::from_millis(40));
+        assert!(!panel.music_active());
+        let first = panel.black_retries.unwrap().0;
+        panel.refresh_black(first - Duration::from_millis(1));
+        assert_eq!(panel.black_refreshes, 0);
+        panel.refresh_black(first);
+        panel.refresh_black(first + Duration::from_millis(130));
+        assert_eq!(panel.black_refreshes, 2);
+        assert!(!panel.pending_refresh());
+        panel.music_stopped();
+        paint(&mut panel, now + Duration::from_millis(300));
+        assert_ne!(panel.read(), Some(BLACK));
+        panel.stop_music(now + Duration::from_secs(1));
+        paint(&mut panel, now + Duration::from_secs(4));
+        assert!(panel.music_active());
+        assert!(!panel.pending_refresh());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn black_refresh_yields_to_firmware_and_new_dialogue() {
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
+        let now = Instant::now();
+        let green = [0., 1., 0., 0.];
+        panel.paint_music(&Sound::default(), music_look(), 1., now);
+        panel.paint(Mode::Listening, green, Duration::ZERO, 1.);
+        panel.begin_exit(Mode::Listening, green, 1.);
+        panel.stop_music(now);
+        assert!(!panel.exiting());
+        assert_eq!(panel.read(), Some(BLACK));
+        let next = panel.black_retries.unwrap().0;
+        let mut foreign = BLACK;
+        foreign[PANEL] = [1, 2, 3, 0];
+        fs::write(&fb, foreign.as_flattened()).unwrap();
+        panel.refresh_black(next);
+        assert_eq!(panel.read(), Some(foreign));
+        assert!(!panel.pending_refresh());
+
+        panel.music_stopped();
+        panel.paint_music(&Sound::default(), music_look(), 1., now);
+        panel.stop_music(now);
+        assert!(panel.pending_refresh());
+        panel.paint(Mode::Listening, green, Duration::ZERO, 1.);
+        assert!(!panel.pending_refresh());
+        assert_eq!(panel.black_refreshes, 0);
+        assert_ne!(panel.read(), Some(BLACK));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn music_releases_both_zones_without_erasing_speech_or_firmware() {
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
+        let look = music_look();
         let now = Instant::now();
         let sound = Sound::default();
         panel.paint_music(&sound, look, 1., now);

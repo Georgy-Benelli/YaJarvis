@@ -3061,7 +3061,10 @@ impl Leds {
                                 || st.station3.as_ref().is_some_and(|s| s.animating() || s.face_active());
                             let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some() || st.midi.show.is_some();
                             // В режиме Off продолжаем обновлять панель до конца затухания.
-                            let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
+                            let station2_exit = st.station2.as_mut().is_some_and(|p| {
+                                p.refresh_black(Instant::now());
+                                p.exiting() || p.pending_refresh()
+                            });
                             if station2_exit || clock_animation || st.orion_music() || st.dialogue_face().is_some() || scene || st.mood.is_some() || ((!st.muted || st.logo_muted()) && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
                                 // Sysfs writes are per-channel, not a framebuffer commit.
@@ -3178,6 +3181,7 @@ impl Leds {
             "color_matrix": !st.matrix.is_identity(),
             "station2_panel": st.station2.is_some(),
             "station2_music_active": st.station2.as_ref().is_some_and(station2::Panel::music_active),
+            "station2_black_refreshes": st.station2.as_ref().map_or(0, |p| p.black_refreshes),
             "station2_frames": st.station2.as_ref().map_or(0, |p| p.frames),
             "station2_errors": st.station2.as_ref().map_or(0, |p| p.errors),
             "station2_handoffs": st.station2.as_ref().map_or(0, |p| p.handoffs),
@@ -3287,6 +3291,17 @@ impl Leds {
         }
     }
 
+    // Не ждём следующего опроса плеера после принятой голосовой паузы.
+    pub(crate) fn stop_station2_music(&self) {
+        let mut st = self.inner.st.lock().unwrap();
+        if st.midi.music.is_some_and(|look| look.ring_enabled)
+            && let Some(panel) = &mut st.station2
+        {
+            panel.stop_music(Instant::now());
+            self.inner.wake.notify_one();
+        }
+    }
+
     pub fn set_music(&self, effect: Option<crate::led_midi::MusicLook>) {
         let mut st = self.inner.st.lock().unwrap();
         let effect = effect.filter(|look| look.brightness > 0 && (look.ring_enabled || look.display != crate::music::PluginDisplayMode::Off));
@@ -3302,7 +3317,7 @@ impl Leds {
         if !effect.is_some_and(|look| look.ring_enabled)
             && let Some(panel) = &mut st.station2
         {
-            panel.release_music();
+            panel.music_stopped();
         }
         st.midi.music = effect;
         if started
