@@ -93,6 +93,35 @@ struct Exit {
     started: Instant,
 }
 
+/// Мягко смешивает цвета обложки и двигает переход по панели.
+/// Два цвета больше не образуют статичные половины.
+fn cover_color(look: MusicLook, pos: f64, t: f64) -> Rgb {
+    let count = look.count.clamp(1, 3);
+    if count == 1 {
+        return look.colors[0];
+    }
+    match look.mode {
+        crate::settings::MusicLedMode::CoverTwo if count >= 2 => {
+            let wave = 0.5 + 0.5 * ((pos * std::f64::consts::TAU * 1.35) + t * 0.85).sin();
+            let smooth = wave * wave * (3.0 - 2.0 * wave);
+            crate::led_midi::blend(look.colors[0], look.colors[1], smooth)
+        }
+        crate::settings::MusicLedMode::CoverThree if count >= 3 => {
+            let x = ((pos * 1.55 + t * 0.035).fract() * 3.0).rem_euclid(3.0);
+            let (a, b, u) = if x < 1.0 {
+                (look.colors[0], look.colors[1], x)
+            } else if x < 2.0 {
+                (look.colors[1], look.colors[2], x - 1.0)
+            } else {
+                (look.colors[2], look.colors[0], x - 2.0)
+            };
+            let smooth = u * u * (3.0 - 2.0 * u);
+            crate::led_midi::blend(a, b, smooth)
+        }
+        _ => look.colors[((pos * count as f64) as usize).min(count - 1)],
+    }
+}
+
 impl Panel {
     pub(super) fn active(&self) -> bool {
         !matches!(self.state, State::Idle)
@@ -269,6 +298,9 @@ impl Panel {
                 crate::settings::MusicLedMode::Rgb => crate::led_midi::vivid((pos + t * 0.06) * 360.0),
                 crate::settings::MusicLedMode::Gradient => {
                     crate::led_midi::gradient(look.colors[0], t * 0.06, pos, pos)
+                }
+                crate::settings::MusicLedMode::CoverTwo | crate::settings::MusicLedMode::CoverThree => {
+                    cover_color(look, pos, t)
                 }
                 _ => look.colors[((pos * count as f64) as usize).min(count - 1)],
             }
@@ -491,6 +523,45 @@ mod tests {
         assert_eq!(panel.black_refreshes, 0);
         assert_ne!(panel.read(), Some(BLACK));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cover_two_is_a_moving_blend_instead_of_two_static_halves() {
+        let look = MusicLook {
+            colors: [[1., 0., 0.], [0., 0., 1.], [0.; 3]],
+            count: 2,
+            brightness: 100,
+            ring_enabled: true,
+            mode: crate::settings::MusicLedMode::CoverTwo,
+            display: crate::music::PluginDisplayMode::Off,
+            alice_preset: Default::default(),
+        };
+        let a = cover_color(look, 0.20, 0.0);
+        let b = cover_color(look, 0.20, 1.0);
+        assert!(a[0] > 0.0 && a[2] > 0.0);
+        assert!(b[0] > 0.0 && b[2] > 0.0);
+        assert_ne!(a, b);
+        assert!(cover_color(look, 0.02, 0.0)[2] > 0.0);
+        assert!(cover_color(look, 0.98, 0.0)[0] > 0.0);
+    }
+
+    #[test]
+    fn cover_three_cycles_through_adjacent_colors() {
+        let look = MusicLook {
+            colors: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            count: 3,
+            brightness: 100,
+            ring_enabled: true,
+            mode: crate::settings::MusicLedMode::CoverThree,
+            display: crate::music::PluginDisplayMode::Off,
+            alice_preset: Default::default(),
+        };
+        let a = cover_color(look, 0.10, 0.0);
+        let b = cover_color(look, 0.35, 0.0);
+        let c = cover_color(look, 0.60, 0.0);
+        assert!(a[0] > 0.0 && a[1] > 0.0);
+        assert!(b[1] > 0.0 && b[2] > 0.0);
+        assert!(c[0] > 0.0 && c[2] > 0.0);
     }
 
     #[test]
