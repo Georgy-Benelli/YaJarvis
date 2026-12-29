@@ -93,8 +93,7 @@ struct Exit {
     started: Instant,
 }
 
-/// Мягко смешивает цвета обложки и двигает переход по панели.
-/// Два цвета больше не образуют статичные половины.
+/// Цвета обложки плавно переходят друг в друга по всей панели.
 fn cover_color(look: MusicLook, pos: f64, t: f64) -> Rgb {
     let count = look.count.clamp(1, 3);
     if count == 1 {
@@ -102,12 +101,14 @@ fn cover_color(look: MusicLook, pos: f64, t: f64) -> Rgb {
     }
     match look.mode {
         crate::settings::MusicLedMode::CoverTwo if count >= 2 => {
-            let wave = 0.5 + 0.5 * ((pos * std::f64::consts::TAU * 1.35) + t * 0.85).sin();
-            let smooth = wave * wave * (3.0 - 2.0 * wave);
+            // На обратном ходе меняем направление без скачка цвета.
+            let cycle = (pos * 1.15 + t * 0.075).rem_euclid(2.0);
+            let u = if cycle <= 1.0 { cycle } else { 2.0 - cycle };
+            let smooth = u * u * (3.0 - 2.0 * u);
             crate::led_midi::blend(look.colors[0], look.colors[1], smooth)
         }
         crate::settings::MusicLedMode::CoverThree if count >= 3 => {
-            let x = ((pos * 1.55 + t * 0.035).fract() * 3.0).rem_euclid(3.0);
+            let x = (pos * 1.35 + t * 0.045).rem_euclid(3.0);
             let (a, b, u) = if x < 1.0 {
                 (look.colors[0], look.colors[1], x)
             } else if x < 2.0 {
@@ -311,8 +312,9 @@ impl Panel {
             let band = ((pos * BANDS as f64) as usize).min(BANDS - 1);
             let bar = sound.bands[band];
             let wave = 0.5 + 0.5 * (t * 2.2 - pos * 5.0).sin();
-            let pulse = (0.10 + 0.45 * bar + 0.20 * sound.loud + 0.25 * wave
-                + if sound.beat { 0.25 * sound.kick } else { 0.0 }).clamp(0.0, 1.0);
+            // На удар баса откликается вся панель, на полосу спектра — её участок.
+            let pulse = (0.10 + 0.42 * bar + 0.18 * sound.loud + 0.20 * wave
+                + if sound.beat { 0.36 * sound.kick } else { 0.0 }).clamp(0.0, 1.0);
             let c = base_color(pos).map(|v| (v * pulse * brightness).clamp(0.0, 1.0));
             let [r, g, b] = rgb_pwm(c);
             frame[i] = [r, g, b, 0];
@@ -557,11 +559,44 @@ mod tests {
             alice_preset: Default::default(),
         };
         let a = cover_color(look, 0.10, 0.0);
-        let b = cover_color(look, 0.35, 0.0);
-        let c = cover_color(look, 0.60, 0.0);
+        let b = cover_color(look, 0.35, 25.0);
+        let c = cover_color(look, 0.35, 48.0);
         assert!(a[0] > 0.0 && a[1] > 0.0);
         assert!(b[1] > 0.0 && b[2] > 0.0);
         assert!(c[0] > 0.0 && c[2] > 0.0);
+    }
+
+    #[test]
+    fn cover_gradient_lights_the_whole_panel_and_pulses_on_beats() {
+        use crate::settings::MusicLedMode::{CoverTwo, CoverThree};
+        let (dir, fb) = super::super::tests::station2_fixture();
+        let mut panel = Panel::open("station2", &dir, &fb).unwrap();
+        let sound = Sound { bands: [0.35; BANDS], loud: 0.35, kick: 0.9, ..Default::default() };
+        let beat = Sound { beat: true, ..sound };
+        let level = |pixel: &[u8; 4]| pixel.iter().copied().map(u16::from).sum::<u16>();
+        for (mode, count) in [(CoverTwo, 2), (CoverThree, 3)] {
+            let look = MusicLook {
+                mode, count, brightness: 70,
+                colors: [[1., 0., 0.], [0., 0., 1.], [0., 1., 0.]],
+                ..music_look()
+            };
+            let start = Instant::now();
+            for step in 0..120 {
+                // Сравниваем одну и ту же фазу движения с ударом и без него.
+                let at = start + Duration::from_millis(570 * step);
+                panel.paint_music(&sound, look, 1., at);
+                let normal = panel.read().unwrap();
+                panel.paint_music(&beat, look, 1., at);
+                let pulse = panel.read().unwrap();
+                for i in 0..PANEL {
+                    assert!(level(&normal[i]) > 0);
+                    assert!(level(&pulse[i]) > level(&normal[i]), "{mode:?} step={step} pixel={i}");
+                }
+            }
+            panel.music_stopped();
+            assert_eq!(panel.read(), Some(BLACK));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
