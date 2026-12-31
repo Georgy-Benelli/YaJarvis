@@ -1,6 +1,8 @@
 //! Главный цикл: микрофон → слово «Джарвис» → разговор с моделью → динамик. Алиса имеет приоритет:
 //! позвали её — Джарвис сразу замолкает и закрывает разговор.
 
+#[path = "local_name.rs"]
+mod local_name;
 #[path = "plugin_wake.rs"]
 mod plugin_wake;
 #[path = "plugin_speech.rs"]
@@ -280,6 +282,25 @@ struct St {
 }
 
 impl St {
+    /// Отказ до первого feed завершает попытку без повтора через запасного ассистента.
+    fn accept_wake_check(&mut self, confirmed: bool, muted: bool) -> bool {
+        if confirmed && !muted && !self.aborted {
+            return true;
+        }
+        if !self.aborted {
+            self.aborted = true;
+            self.end_reason = Some(if muted { "stop" } else { "false_wake" });
+        }
+        self.holding = false;
+        self.hold.clear();
+        self.hold_clean.clear();
+        self.preroll_clean.clear();
+        self.first_whisper = None;
+        self.keep_replay = false;
+        self.replay = None;
+        false
+    }
+
     fn take_session(&mut self) -> Option<Arc<dyn Session>> {
         self.live.take().or_else(|| self.plugin_synthesis.take())
     }
@@ -5753,6 +5774,12 @@ impl Engine {
         if source.starts_with("plugin:") && target_profile_id.as_deref() != Some(initial_profile.id.as_str()) {
             return None;
         }
+        // Обрабатываем копию уже прошедшего слова, параллельно с биометрией.
+        let local_word = local_name::required(s.wake_check && by_word, &source, &wake_phrase);
+        let begin_check = |word| local_name::Check::start(word, &self.data, &clip);
+        let early_check = local_word
+            .filter(|_| initial_profile.engine == "chatgpt" && !initial_profile.is_classic())
+            .map(begin_check);
         let mut profile = ConversationProfile::new(initial_profile);
         if by_word
             && s.counteractivation_enabled
@@ -5852,6 +5879,10 @@ impl Engine {
         if chat {
             p.single_reply = false;
         }
+        // Биометрия может сменить профиль. Для запасного берём исходный clip даже при пустом preroll.
+        let name_check = if p.engine == "chatgpt" && !p.is_classic() {
+            early_check.or_else(|| local_word.map(begin_check))
+        } else { None };
         // Запасному движку имя не повторяют: искать его в расшифровке незачем.
         let sure = !unsure || preroll.is_empty() || !hears_name(&p);
         if opening.is_some() && (!PluginOpening::supported(&p) || target_profile_id.as_deref() != Some(p.id.as_str())
@@ -6086,6 +6117,20 @@ impl Engine {
             let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone(), opening.map(|(o, _)| o), recipient.is_some());
             let session_done = opening_at.elapsed();
             *active_session.lock().unwrap() = Some(Arc::downgrade(&x));
+            // Пока st.live не опубликован, звук остаётся в локальном st.hold.
+            // Не увеличивать предысторию из-за речи, начавшейся во время проверки.
+            let checked_word = name_check.is_some();
+            if let Some(check) = name_check {
+                let wait = Instant::now();
+                let verdict = check.finish();
+                log::debug!("local_name source={source} result={} wait_ms={} since_wake_ms={}",
+                    verdict.err().unwrap_or("ok"), wait.elapsed().as_millis(), opening_at.elapsed().as_millis());
+                let muted = self.mic.is_muted();
+                if !self.st.lock().unwrap().accept_wake_check(verdict.is_ok(), muted) {
+                    x.close();
+                    return Err(None);
+                }
+            }
             // Отклик («Угу», «Да?») играет сразу, как только после слова короткая тишина, а не после
             // окна быстрых фраз Vosk (раньше это стоило 0.7 с). Слитную фразу не перебиваем.
             let mut reply_played = cue_played;
@@ -6125,13 +6170,16 @@ impl Engine {
                 return Err(None);
             }
             let (_, init_stats) = {
+                // После локального подтверждения модели не нужно повторно слышать имя.
+                // Сохраняем обычные 250 мс до триггера и весь вопрос из st.hold.
+                let preroll = local_name::prefix(&preroll, checked_word);
                 let first_whisper = self.ear.lock().unwrap().first(preroll.len());
                 let mut st = self.st.lock().unwrap();
                 st.first_whisper = first_whisper;
                 handoff_initial_audio(
                     &mut st,
                     if p.is_classic() { "classic" } else { &p.engine },
-                    &preroll,
+                    preroll,
                     opening_at,
                     s.mic_boost_db,
                     reply_played,
@@ -9689,6 +9737,84 @@ mod tests {
         fn say(&self, _text: &str) -> Result<(), String> { Ok(()) }
         fn close(&self) {}
         fn dialog(&self) -> &crate::session::Dialog { &self.dialog }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_wake_never_feeds_gpt_or_restarts_chat_even_at_high_confidence() {
+        let dir = std::env::temp_dir().join(format!("jarvis-wake-check-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = new_test_engine(&dir);
+        e.store.update(|s| {
+            s.wake_check = true;
+            s.chatgpt = serde_json::json!({"account":"test","refresh":"test"});
+            for p in &mut s.profiles {
+                p.engine = "chatgpt".into();
+                p.mode = "live".into();
+            }
+            Ok::<(), std::io::Error>(())
+        }).unwrap();
+        tokio::task::spawn_blocking(move || {
+            let now = std::time::Instant::now();
+            let spy = SpySession::new(now);
+            let session = spy.clone();
+            *e.scripted.lock().unwrap() = Some(Box::new(move || session.clone()));
+            e.chat.arm(true);
+            e.chat.begin(now, false);
+            {
+                let mut st = e.st.lock().unwrap();
+                st.holding = true;
+                st.hold = vec![900; 1600];
+            }
+            // Тишина в момент активации, затем звук в ожидании проверки.
+            let result = e.converse("слово".into(), true, false, false, vec![0; 8000],
+                vec![0; 8000], vec![], now, 0.99, None, "Джарвис".into(), None, false, None);
+            assert!(result.is_none());
+            assert!(spy.all_samples().is_empty() && spy.wake.lock().unwrap().is_empty());
+            assert_eq!(e.st.lock().unwrap().end_reason, Some("false_wake"));
+            assert!(!e.chat.on() && e.chat.take_again().is_none());
+        }).await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejected_wake_discards_pending_audio_and_prevents_replay() {
+        for (confirmed, muted, prior, expected) in [
+            (false, false, None, "false_wake"),
+            (true, true, None, "stop"),
+            (true, false, Some("stop"), "stop"),
+            (false, false, Some("command"), "command"),
+        ] {
+            let mut st = super::St {
+                holding: true, hold: vec![800; 1600], hold_clean: vec![700; 1600],
+                preroll_clean: vec![600; 4000], first_whisper: Some(vec![40; 4000]),
+                keep_replay: true, aborted: prior.is_some(), end_reason: prior, ..Default::default()
+            };
+            assert!(!st.accept_wake_check(confirmed, muted));
+            assert!(st.aborted && st.live.is_none() && !st.holding);
+            assert_eq!(st.end_reason, Some(expected));
+            assert!(st.hold.is_empty() && st.hold_clean.is_empty() && st.preroll_clean.is_empty());
+            assert!(st.first_whisper.is_none() && !st.keep_replay);
+            assert_eq!(st.rewind(), None);
+        }
+    }
+
+    #[test]
+    fn verified_wake_caps_history_and_keeps_the_whole_question() {
+        let now = std::time::Instant::now();
+        let history = vec![500; super::RATE];
+        let question = vec![1000; super::RATE / 2];
+        let mut st = super::St {
+            holding: true, hold: question.clone(), input_at: Some(now), ..Default::default()
+        };
+        let spy = SpySession::new(now);
+        let sess: std::sync::Arc<dyn super::Session> = spy.clone();
+        assert!(st.accept_wake_check(true, false));
+        assert!(st.live.is_none() && spy.all_samples().is_empty());
+        let before = super::local_name::prefix(&history, true);
+        let (_, stats) = super::handoff_initial_audio(&mut st, "chatgpt", before, now, 0, false, &sess);
+        assert!(st.live.is_some() && stats.heard_input);
+        assert_eq!(stats.dropped_hold_samples, 0);
+        assert_eq!(spy.all_samples(), [before, &question].concat());
     }
 
     #[test]
